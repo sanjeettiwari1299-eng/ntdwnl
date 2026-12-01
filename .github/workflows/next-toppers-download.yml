@@ -1,6 +1,6 @@
 # .github/workflows/next-toppers-download.yml
 # Next Toppers Batch 58 - Videos only → PoMf2
-# Download → Upload → Delete for each video
+# Simple sequential approach with bulletproof error handling
 
 name: Next Toppers Videos Download
 
@@ -24,72 +24,95 @@ jobs:
 
       - name: Fetch batch data
         run: |
-          python3 -c "
-          import urllib.request, json, codecs
+          python3 << 'PYEOF'
+          import urllib.request, json, codecs, sys
 
-          CHUNK_URL = 'https://spidytopper.vercel.app/_next/static/chunks/417-aa9c5b298a2eb823.js'
-          req = urllib.request.Request(CHUNK_URL, headers={'User-Agent': 'Mozilla/5.0'})
-          raw = urllib.request.urlopen(req, timeout=60).read()
+          try:
+              CHUNK_URL = "https://spidytopper.vercel.app/_next/static/chunks/417-aa9c5b298a2eb823.js"
+              req = urllib.request.Request(CHUNK_URL, headers={"User-Agent": "Mozilla/5.0"})
+              raw = urllib.request.urlopen(req, timeout=60).read()
 
-          start = raw.find(b\"JSON.parse('\")
-          content_start = start + len(b\"JSON.parse('\")
-          i = content_start
-          while i < len(raw):
-              if raw[i:i+1] == b\"'\":
-                  if i > 0 and raw[i-1:i] == b\"\\\\\":
-                      i += 1; continue
-                  break
-              i += 1
-          json_bytes = raw[content_start:i]
-          json_str = json_bytes.decode('utf-8', errors='replace')
-          unescaped = codecs.decode(json_str, 'unicode_escape')
-          data = json.loads(unescaped)
+              start = raw.find(b"JSON.parse('")
+              content_start = start + len(b"JSON.parse('")
+              i = content_start
+              while i < len(raw):
+                  if raw[i:i+1] == b"'":
+                      if i > 0 and raw[i-1:i] == b"\\":
+                          i += 1; continue
+                      break
+                  i += 1
+              json_bytes = raw[content_start:i]
+              json_str = json_bytes.decode("utf-8", errors="replace")
+              unescaped = codecs.decode(json_str, "unicode_escape")
+              data = json.loads(unescaped)
 
-          batch58 = [b for b in data['jc'] if b['batch_id'] == 58][0]
+              batch58 = [b for b in data["jc"] if b["batch_id"] == 58][0]
 
-          videos = []
+              videos = []
 
-          def collect_files(items, subject_name, chapter_title, folder_path):
-              for item in items:
-                  if item.get('type') == 'folder':
-                      new_path = folder_path + '/' + item.get('title', '')
-                      collect_files(item.get('contents', []), subject_name, chapter_title, new_path)
-                  elif item.get('type') == 'file':
-                      url = item.get('stream_url', '')
-                      title = item.get('title', '')
-                      entry = {
-                          'subject': subject_name.replace('/', '_').replace(' ', '_').strip('_'),
-                          'chapter': chapter_title,
-                          'folder_path': folder_path,
-                          'title': title,
-                          'stream_url': url
-                      }
-                      if '.m3u8' in url.lower() or '.mp4' in url.lower() or 'video' in url.lower():
-                          videos.append(entry)
+              def collect_files(items, subject_name, chapter_title, folder_path):
+                  for item in items:
+                      try:
+                          if item.get("type") == "folder":
+                              new_path = folder_path + "/" + item.get("title", "")
+                              collect_files(item.get("contents", []), subject_name, chapter_title, new_path)
+                          elif item.get("type") == "file":
+                              url = item.get("stream_url", "")
+                              title = item.get("title", "")
+                              if ".m3u8" in url.lower() or ".mp4" in url.lower() or "video" in url.lower():
+                                  videos.append({
+                                      "subject": subject_name.replace("/", "_").replace(" ", "_").strip("_"),
+                                      "chapter": chapter_title,
+                                      "title": title,
+                                      "stream_url": url
+                                  })
+                      except:
+                          pass
 
-          for s in batch58['subjects']:
-              sname = s.get('subject_name', '').replace('/', '_').replace(' ', '_').strip('_')
-              for ch in s.get('chapters', []):
-                  ctitle = ch.get('title', '')
-                  collect_files(ch.get('contents', []), sname, ctitle, ctitle)
+              for s in batch58["subjects"]:
+                  sname = s.get("subject_name", "").replace("/", "_").replace(" ", "_").strip("_")
+                  for ch in s.get("chapters", []):
+                      ctitle = ch.get("title", "")
+                      collect_files(ch.get("contents", []), sname, ctitle, ctitle)
 
-          with open('videos_list.json', 'w') as f:
-              json.dump(videos, f, indent=2)
-          print(f'Videos: {len(videos)}')
-          "
+              with open("videos_list.json", "w") as f:
+                  json.dump(videos, f, indent=2)
+              print(f"Videos: {len(videos)}")
+          except Exception as e:
+              print(f"Error: {e}")
+              sys.exit(1)
+          PYEOF
 
-      - name: Download Videos + Upload to PoMf2 + Delete
+      - name: Download and Upload Videos
         run: |
           python3 << 'PYEOF'
-          import json, subprocess, os, time
-          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import json, subprocess, os, time, sys
 
-          with open('videos_list.json') as f:
-              videos = json.load(f)
+          def log(msg):
+              print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+          def safe_json(output):
+              """Parse JSON safely, return None if fails."""
+              if not output or not output.strip():
+                  return None
+              try:
+                  return json.loads(output.strip())
+              except:
+                  return None
+
+          # Load video list
+          try:
+              with open("videos_list.json") as f:
+                  videos = json.load(f)
+          except Exception as e:
+              log(f"FATAL: Cannot read videos_list.json: {e}")
+              sys.exit(1)
+
+          log(f"Total videos: {len(videos)}")
 
           POMF_UPLOAD = "https://pomf2.lain.la/upload.php"
           BASE = "nt_downloads"
-          WORKERS = 3
+          os.makedirs(BASE, exist_ok=True)
 
           # Load existing links
           links = []
@@ -109,136 +132,126 @@ jobs:
                       for l in links:
                           f.write(f"{l['url']}\t{l['subject']}/{l['chapter']}/{l['title']}\n")
               except Exception as e:
-                  print(f"Save links error: {e}", flush=True)
+                  log(f"Warning: save_links failed: {e}")
 
-          def pomf_upload(filepath):
-              """Upload file to PoMf2 with safe JSON parsing."""
+          def upload_to_pomf(filepath):
+              """Upload file to PoMf2, return URL or None."""
               for attempt in range(3):
                   try:
                       r = subprocess.run(
                           ["curl", "-s", "-F", f"files[]=@{filepath}", POMF_UPLOAD, "--max-time", "600"],
                           capture_output=True, timeout=650
                       )
-                      output = r.stdout.decode('utf-8', errors='replace').strip()
-                      if not output:
-                          print(f"  Empty response, retry {attempt+1}", flush=True)
-                          time.sleep(10)
-                          continue
+                      output = r.stdout.decode("utf-8", errors="replace").strip()
+                      resp = safe_json(output)
 
-                      try:
-                          resp = json.loads(output)
-                      except json.JSONDecodeError:
-                          print(f"  Not JSON: {output[:200]}", flush=True)
-                          time.sleep(10)
-                          continue
-
-                      if resp.get("success"):
+                      if resp and resp.get("success"):
                           return resp["files"][0]["url"]
                       else:
-                          print(f"  Failed: {resp.get('description', 'unknown')}", flush=True)
+                          log(f"  Upload attempt {attempt+1}: {resp if resp else 'no response'}")
                           time.sleep(10)
                   except Exception as e:
-                      print(f"  Error: {e}", flush=True)
+                      log(f"  Upload error: {e}")
                       time.sleep(10)
 
               return None
 
-          def process_video(item, idx):
-              subject = item["subject"]
-              chapter = item["chapter"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
-              title = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
-              out_dir = os.path.join(BASE, subject, chapter)
-              os.makedirs(out_dir, exist_ok=True)
-              out_file = os.path.join(out_dir, title + ".mp4")
-              part_file = out_file + ".part"
-              fname = title + ".mp4"
+          done = 0
+          failed = 0
+          skipped = 0
 
-              if fname in uploaded_files:
-                  return "SKIP: " + subject + "/" + chapter + "/" + title
-
-              url = item["stream_url"]
-
-              # Download
+          for i, item in enumerate(videos, 1):
               try:
-                  subprocess.run(
-                      ["yt-dlp", "-o", out_file, "-f", "1061",
-                       "--no-warnings", "--no-playlist",
-                       "--retries", "3", "--fragment-retries", "3",
-                       "--socket-timeout", "30", url],
-                      capture_output=True, timeout=2700
-                  )
-                  size = os.path.getsize(out_file) if os.path.exists(out_file) else 0
-                  if size < 1000000:
+                  subject = item["subject"]
+                  chapter = item["chapter"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
+                  title = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
+                  fname = title + ".mp4"
+
+                  # Skip if already uploaded
+                  if fname in uploaded_files:
+                      skipped += 1
+                      continue
+
+                  out_dir = os.path.join(BASE, subject, chapter)
+                  os.makedirs(out_dir, exist_ok=True)
+                  out_file = os.path.join(out_dir, fname)
+                  part_file = out_file + ".part"
+
+                  url = item["stream_url"]
+
+                  # Download video
+                  log(f"[{i}/{len(videos)}] Downloading: {subject}/{chapter}/{title}")
+                  try:
+                      subprocess.run(
+                          ["yt-dlp", "-o", out_file, "-f", "1061",
+                           "--no-warnings", "--no-playlist",
+                           "--retries", "2", "--fragment-retries", "2",
+                           "--socket-timeout", "30", url],
+                          capture_output=True, timeout=1800
+                      )
+                  except subprocess.TimeoutExpired:
+                      log(f"  Download TIMEOUT")
                       if os.path.exists(part_file): os.remove(part_file)
-                      return "FAIL: " + subject + "/" + chapter + "/" + title + " (" + str(size) + "B)"
-              except subprocess.TimeoutExpired:
-                  if os.path.exists(part_file): os.remove(part_file)
-                  return "TIMEOUT: " + subject + "/" + chapter + "/" + title
-              except Exception as e:
-                  return "ERROR: " + subject + "/" + chapter + "/" + title + " - " + str(e)
+                      failed += 1
+                      continue
+                  except Exception as e:
+                      log(f"  Download ERROR: {e}")
+                      failed += 1
+                      continue
 
-              # Upload
-              purl = pomf_upload(out_file)
+                  # Check if download succeeded
+                  if not os.path.exists(out_file) or os.path.getsize(out_file) < 1000000:
+                      if os.path.exists(part_file): os.remove(part_file)
+                      log(f"  Download FAILED (size too small)")
+                      failed += 1
+                      continue
 
-              # Delete from disk regardless
-              for f in [out_file, part_file]:
-                  if os.path.exists(f):
-                      os.remove(f)
+                  size = os.path.getsize(out_file)
 
-              if purl:
-                  return "OK: " + subject + "/" + chapter + "/" + title + " (" + str(size//1024//1024) + "MB) -> " + purl
-              else:
-                  return "UPLOAD_FAIL: " + subject + "/" + chapter + "/" + title
+                  # Upload to PoMf2
+                  log(f"  Uploading ({size//1024//1024}MB)...")
+                  purl = upload_to_pomf(out_file)
 
-          done = 0; failed = 0; skipped = 0
-
-          try:
-              with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-                  futures = {}
-                  for i, item in enumerate(videos, 1):
-                      future = pool.submit(process_video, item, i)
-                      futures[future] = (i, item)
-
-                  for future in as_completed(futures):
+                  # Delete from disk
+                  for f in [out_file, part_file]:
                       try:
-                          idx, item = futures[future]
-                          result = future.result()
+                          if os.path.exists(f): os.remove(f)
+                      except:
+                          pass
 
-                          if result.startswith("OK"):
-                              done += 1
-                              title_clean = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
-                              entry = {
-                                  "url": result.split("-> ")[1] if "-> " in result else "",
-                                  "subject": item["subject"],
-                                  "chapter": item["chapter"],
-                                  "title": item["title"],
-                                  "type": "video",
-                                  "file": title_clean + ".mp4",
-                                  "size": 0
-                              }
-                              links.append(entry)
-                              uploaded_files.add(title_clean + ".mp4")
-                              save_links()
-                              print(f"[{idx}/{len(videos)}] {result}", flush=True)
-                          elif result.startswith("SKIP"):
-                              skipped += 1
-                          else:
-                              failed += 1
-                              print(f"[{idx}/{len(videos)}] {result}", flush=True)
+                  if purl:
+                      done += 1
+                      entry = {
+                          "url": purl,
+                          "subject": subject,
+                          "chapter": chapter,
+                          "title": title,
+                          "type": "video",
+                          "file": fname,
+                          "size": size
+                      }
+                      links.append(entry)
+                      uploaded_files.add(fname)
+                      save_links()
+                      log(f"  OK -> {purl}")
+                  else:
+                      failed += 1
+                      log(f"  UPLOAD FAILED")
 
-                          total = done + failed + skipped
-                          if total % 10 == 0:
-                              print(f"Progress: {done} OK, {failed} FAIL, {skipped} SKIP / {len(videos)}", flush=True)
+                  if done % 10 == 0:
+                      log(f"Progress: {done} OK, {failed} FAIL, {skipped} SKIP / {len(videos)}")
 
-                  print(f"Videos DONE: {done} OK, {failed} failed, {skipped} skipped")
-          except Exception as e:
-              print(f"Fatal error: {e}", flush=True)
+              except Exception as e:
+                  failed += 1
+                  log(f"[{i}/{len(videos)}] ERROR: {e}")
 
+          log(f"=== DONE: {done} OK, {failed} failed, {skipped} skipped ===")
           save_links()
           PYEOF
 
       - name: Upload links artifact
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: video-links
           path: |
@@ -246,10 +259,10 @@ jobs:
             pomf_links.json
           retention-days: 90
 
-      - name: Commit progress (for resume)
+      - name: Commit progress
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add pomf_links.txt pomf_links.json
+          git add pomf_links.txt pomf_links.json 2>/dev/null
           git commit -m "Progress: updated video links" || echo "No changes to commit"
-          git push
+          git push 2>/dev/null || echo "Push failed"
