@@ -1,17 +1,18 @@
 # .github/workflows/next-toppers-download.yml
-# Next Toppers Batch 58 - Auto Download + Auto Upload to PoMf2 + Delete
-# Downloads each file, uploads to PoMf2 immediately, then deletes from disk
-# so disk space never fills up (GitHub Actions free tier = ~14GB disk)
+# Next Toppers Batch 58
+# PDFs → Frisk.page (2GB/file, 4GB/day limit)
+# Videos → PoMf2.lain.la (1GB/file, no daily limit)
+# Download → Upload → Delete for each file (disk space never fills up)
 
-name: Next Toppers Download + PoMf2 Upload
+name: Next Toppers Download + Upload
 
 on:
-  workflow_dispatch:  # manual trigger only
+  workflow_dispatch:
 
 jobs:
   download-and-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 350  # 5h50m - within the 6h free tier limit
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repo
@@ -84,7 +85,10 @@ jobs:
           print(f'Videos: {len(videos)}, PDFs: {len(pdfs)}')
           "
 
-      - name: Download PDFs + Upload + Delete
+      # ============================================================
+      # PDFs → Frisk.page
+      # ============================================================
+      - name: Download PDFs + Upload to Frisk + Delete
         run: |
           python3 << 'PYEOF'
           import json, subprocess, os, time
@@ -92,7 +96,7 @@ jobs:
           with open('pdfs_list.json') as f:
               pdfs = json.load(f)
 
-          UPLOAD_URL = "https://pomf2.lain.la/upload.php"
+          FRISK_UPLOAD = "https://frisk.page/api/files/upload"
           BASE = "nt_downloads"
           os.makedirs(BASE, exist_ok=True)
 
@@ -100,26 +104,21 @@ jobs:
           if os.path.exists("pomf_links.json"):
               with open("pomf_links.json") as f:
                   links = json.load(f)
-          uploaded_files = {l.get("file") for l in links}
+          uploaded_files = {l.get("file") for l in links if l.get("type") == "pdf"}
 
-          def upload_with_retry(filepath, max_retries=3):
-              """Upload file to PoMf2 with retry logic and safe JSON parsing."""
+          def frisk_upload(filepath, max_retries=3):
+              """Upload to Frisk: POST /api/files/upload → poll /api/files/upload-jobs/{id}"""
               for attempt in range(max_retries):
                   try:
+                      # Step 1: Upload file
                       r = subprocess.run(
-                          ["curl", "-s", "-w", "\\n%{http_code}", "-F", f"files[]=@{filepath}", UPLOAD_URL, "--max-time", "300"],
+                          ["curl", "-s", "-w", "\\n%{http_code}", "-F", f"file=@{filepath}", FRISK_UPLOAD, "--max-time", "300"],
                           capture_output=True, timeout=350
                       )
                       output = r.stdout.decode('utf-8', errors='replace')
-
-                      # Split response and HTTP code
                       parts = output.rstrip().rsplit("\n", 1)
-                      if len(parts) == 2:
-                          json_str = parts[0]
-                          http_code = parts[1]
-                      else:
-                          json_str = output
-                          http_code = "0"
+                      json_str = parts[0] if len(parts) == 2 else output
+                      http_code = parts[1] if len(parts) == 2 else "0"
 
                       if not json_str.strip():
                           print(f"  Empty response (HTTP {http_code}), retrying...", flush=True)
@@ -127,11 +126,31 @@ jobs:
                           continue
 
                       resp = json.loads(json_str)
-                      if resp.get("success"):
-                          return resp["files"][0]["url"], resp["files"][0].get("size", 0)
-                      else:
-                          print(f"  Upload failed: {resp.get('description', 'unknown')}, retrying...", flush=True)
+                      if not resp.get("job_id"):
+                          print(f"  No job_id: {resp}, retrying...", flush=True)
                           time.sleep(5 * (attempt + 1))
+                          continue
+
+                      job_id = resp["job_id"]
+
+                      # Step 2: Poll for completion
+                      for poll in range(30):
+                          time.sleep(2)
+                          r2 = subprocess.run(
+                              ["curl", "-s", f"https://frisk.page/api/files/upload-jobs/{job_id}", "--max-time", "30"],
+                              capture_output=True, timeout=35
+                          )
+                          job = json.loads(r2.stdout.decode('utf-8', errors='replace'))
+                          if job.get("status") == "completed":
+                              upload = job.get("upload", {})
+                              return upload.get("file_url"), upload.get("size_bytes", 0)
+                          elif job.get("status") == "failed":
+                              print(f"  Job failed: {job.get('message')}", flush=True)
+                              break
+
+                      print(f"  Job timeout, retrying...", flush=True)
+                      time.sleep(5 * (attempt + 1))
+
                   except json.JSONDecodeError:
                       print(f"  JSON parse error, retrying...", flush=True)
                       time.sleep(5 * (attempt + 1))
@@ -168,7 +187,7 @@ jobs:
                   print(f"PDF FAIL: {title} ({size}B)", flush=True)
                   continue
 
-              purl, psize = upload_with_retry(out_file)
+              purl, psize = frisk_upload(out_file)
               if purl:
                   entry = {
                       "url": purl, "subject": subject, "chapter": chapter,
@@ -181,7 +200,7 @@ jobs:
                   print(f"PDF OK: {subject}/{chapter}/{title} ({size//1024}KB) -> {purl}", flush=True)
               else:
                   failed += 1
-                  print(f"PDF UPLOAD FAIL: {title} (all retries exhausted)", flush=True)
+                  print(f"PDF FRISK UPLOAD FAIL: {title}", flush=True)
 
               if os.path.exists(out_file):
                   os.remove(out_file)
@@ -198,7 +217,10 @@ jobs:
           print(f"PDFs DONE: {done}/{len(pdfs)} (failed: {failed})")
           PYEOF
 
-      - name: Download Videos + Upload + Delete
+      # ============================================================
+      # Videos → PoMf2.lain.la
+      # ============================================================
+      - name: Download Videos + Upload to PoMf2 + Delete
         run: |
           python3 << 'PYEOF'
           import json, subprocess, os, time
@@ -207,15 +229,15 @@ jobs:
           with open('videos_list.json') as f:
               videos = json.load(f)
 
-          UPLOAD_URL = "https://pomf2.lain.la/upload.php"
+          POMF_UPLOAD = "https://pomf2.lain.la/upload.php"
           BASE = "nt_downloads"
-          WORKERS = 4  # Reduced to 4 for stable PoMf2 uploads
+          WORKERS = 4
 
           links = []
           if os.path.exists("pomf_links.json"):
               with open("pomf_links.json") as f:
                   links = json.load(f)
-          uploaded_files = {l.get("file") for l in links}
+          uploaded_files = {l.get("file") for l in links if l.get("type") == "video"}
 
           def save_links():
               with open("pomf_links.json", "w") as f:
@@ -224,24 +246,19 @@ jobs:
                   for l in links:
                       f.write(f"{l['url']}\t{l['subject']}/{l['chapter']}/{l['title']}\n")
 
-          def upload_with_retry(filepath, max_retries=3):
+          def pomf_upload(filepath, max_retries=3):
               for attempt in range(max_retries):
                   try:
                       r = subprocess.run(
-                          ["curl", "-s", "-w", "\\n%{http_code}", "-F", f"files[]=@{filepath}", UPLOAD_URL, "--max-time", "600"],
+                          ["curl", "-s", "-w", "\\n%{http_code}", "-F", f"files[]=@{filepath}", POMF_UPLOAD, "--max-time", "600"],
                           capture_output=True, timeout=650
                       )
                       output = r.stdout.decode('utf-8', errors='replace')
                       parts = output.rstrip().rsplit("\n", 1)
-                      if len(parts) == 2:
-                          json_str = parts[0]
-                          http_code = parts[1]
-                      else:
-                          json_str = output
-                          http_code = "0"
+                      json_str = parts[0] if len(parts) == 2 else output
 
                       if not json_str.strip():
-                          print(f"  Empty response (HTTP {http_code}), retrying...", flush=True)
+                          print(f"  Empty response, retrying...", flush=True)
                           time.sleep(5 * (attempt + 1))
                           continue
 
@@ -249,7 +266,7 @@ jobs:
                       if resp.get("success"):
                           return resp["files"][0]["url"], resp["files"][0].get("size", 0)
                       else:
-                          print(f"  Upload failed: {resp.get('description', 'unknown')}, retrying...", flush=True)
+                          print(f"  Upload failed: {resp.get('description')}, retrying...", flush=True)
                           time.sleep(5 * (attempt + 1))
                   except json.JSONDecodeError:
                       print(f"  JSON parse error, retrying...", flush=True)
@@ -294,15 +311,13 @@ jobs:
               except Exception as e:
                   return "ERROR: " + subject + "/" + chapter + "/" + title + " - " + str(e)
 
-              # Upload
-              purl, psize = upload_with_retry(out_file)
+              # Upload to PoMf2
+              purl, psize = pomf_upload(out_file)
               if purl:
-                  # Delete from disk
                   if os.path.exists(out_file): os.remove(out_file)
                   if os.path.exists(part_file): os.remove(part_file)
                   return "OK: " + subject + "/" + chapter + "/" + title + " (" + str(size//1024//1024) + "MB) -> " + purl
               else:
-                  # Delete file even if upload failed
                   if os.path.exists(out_file): os.remove(out_file)
                   if os.path.exists(part_file): os.remove(part_file)
                   return "UPLOAD_FAIL: " + subject + "/" + chapter + "/" + title
@@ -350,12 +365,10 @@ jobs:
       - name: Upload links artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pomf-links
+          name: all-links
           path: |
             pomf_links.txt
             pomf_links.json
-            videos_list.json
-            pdfs_list.json
           retention-days: 90
 
       - name: Commit progress (for resume)
@@ -363,5 +376,5 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add pomf_links.txt pomf_links.json
-          git commit -m "Progress: updated pomf links" || echo "No changes to commit"
+          git commit -m "Progress: updated links" || echo "No changes to commit"
           git push
