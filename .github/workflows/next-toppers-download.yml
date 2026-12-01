@@ -1,6 +1,7 @@
 # .github/workflows/next-toppers-download.yml
-# Next Toppers Batch 58 - Auto Download + Upload to PoMf2
-# Push this file to .github/workflows/ in your repo to activate
+# Next Toppers Batch 58 - Auto Download + Auto Upload to PoMf2 + Delete
+# Downloads each file, uploads to PoMf2 immediately, then deletes from disk
+# so disk space never fills up (GitHub Actions free tier = ~14GB disk)
 
 name: Next Toppers Download + PoMf2 Upload
 
@@ -83,7 +84,7 @@ jobs:
           print(f'Videos: {len(videos)}, PDFs: {len(pdfs)}')
           "
 
-      - name: Download PDFs
+      - name: Download PDFs + Upload + Delete (free disk space)
         run: |
           python3 << 'PYEOF'
           import json, subprocess, os, time
@@ -91,9 +92,18 @@ jobs:
           with open('pdfs_list.json') as f:
               pdfs = json.load(f)
 
+          UPLOAD_URL = "https://pomf2.lain.la/upload.php"
           BASE = "nt_downloads"
           os.makedirs(BASE, exist_ok=True)
+
+          links = []
+          if os.path.exists("pomf_links.json"):
+              with open("pomf_links.json") as f:
+                  links = json.load(f)
+          uploaded_urls = {l["url"] for l in links}
+
           done = 0
+          failed = 0
 
           for item in pdfs:
               subject = item["subject"]
@@ -103,25 +113,64 @@ jobs:
               os.makedirs(out_dir, exist_ok=True)
               out_file = os.path.join(out_dir, title + ".pdf")
 
-              if os.path.exists(out_file) and os.path.getsize(out_file) > 1000:
+              # Skip if already uploaded (check by filename in links)
+              already = any(l.get("file") == title + ".pdf" and l.get("subject") == subject for l in links)
+              if already:
                   done += 1
                   continue
 
               url = item["stream_url"]
+
+              # Download PDF
               subprocess.run(
                   ["curl", "-sL", "-o", out_file, "--max-time", "120", url],
                   capture_output=True, timeout=150
               )
               size = os.path.getsize(out_file) if os.path.exists(out_file) else 0
-              if size > 1000:
-                  done += 1
-                  if done % 50 == 0:
-                      print(f"PDFs: {done}/{len(pdfs)}")
+              if size <= 1000:
+                  failed += 1
+                  print(f"PDF FAIL: {title} ({size}B)", flush=True)
+                  continue
 
-          print(f"PDFs DONE: {done}/{len(pdfs)}")
+              # Upload to PoMf2
+              r = subprocess.run(
+                  ["curl", "-s", "-F", f"files[]=@{out_file}", UPLOAD_URL, "--max-time", "300"],
+                  capture_output=True, timeout=350
+              )
+              resp = json.loads(r.stdout.decode('utf-8', errors='replace'))
+              if resp.get("success"):
+                  purl = resp["files"][0]["url"]
+                  entry = {
+                      "url": purl, "subject": subject, "chapter": chapter,
+                      "title": title, "type": "pdf",
+                      "file": title + ".pdf",
+                      "size": resp["files"][0].get("size", 0)
+                  }
+                  links.append(entry)
+                  done += 1
+                  print(f"PDF OK: {subject}/{chapter}/{title} ({size//1024}KB) -> {purl}", flush=True)
+              else:
+                  failed += 1
+                  print(f"PDF UPLOAD FAIL: {title} - {resp.get('description')}", flush=True)
+
+              # Delete from disk to free space
+              if os.path.exists(out_file):
+                  os.remove(out_file)
+
+              if done % 50 == 0:
+                  print(f"PDFs: {done}/{len(pdfs)} (failed: {failed})", flush=True)
+
+          # Save links
+          with open("pomf_links.json", "w") as f:
+              json.dump(links, f, indent=2)
+          with open("pomf_links.txt", "w") as f:
+              for l in links:
+                  f.write(f"{l['url']}\t{l['subject']}/{l['chapter']}/{l['title']}\n")
+
+          print(f"PDFs DONE: {done}/{len(pdfs)} (failed: {failed})")
           PYEOF
 
-      - name: Download Videos (480p, parallel)
+      - name: Download Videos + Upload + Delete (free disk space)
         run: |
           python3 << 'PYEOF'
           import json, subprocess, os, time
@@ -130,10 +179,24 @@ jobs:
           with open('videos_list.json') as f:
               videos = json.load(f)
 
+          UPLOAD_URL = "https://pomf2.lain.la/upload.php"
           BASE = "nt_downloads"
-          WORKERS = 8
+          WORKERS = 6  # Reduced to 6 for stable uploads
 
-          def download_one(item, idx):
+          # Load existing links for resume
+          links = []
+          if os.path.exists("pomf_links.json"):
+              with open("pomf_links.json") as f:
+                  links = json.load(f)
+
+          def save_links():
+              with open("pomf_links.json", "w") as f:
+                  json.dump(links, f, indent=2)
+              with open("pomf_links.txt", "w") as f:
+                  for l in links:
+                      f.write(f"{l['url']}\t{l['subject']}/{l['chapter']}/{l['title']}\n")
+
+          def download_upload_delete(item, idx):
               subject = item["subject"]
               chapter = item["chapter"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
               title = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
@@ -142,107 +205,100 @@ jobs:
               out_file = os.path.join(out_dir, title + ".mp4")
               part_file = out_file + ".part"
 
-              if os.path.exists(out_file) and os.path.getsize(out_file) > 1000000:
+              # Skip if already uploaded
+              already = any(l.get("file") == title + ".mp4" and l.get("subject") == subject for l in links)
+              if already:
                   return f"SKIP: {subject}/{chapter}/{title}"
 
               url = item["stream_url"]
+
+              # Download video
               try:
                   r = subprocess.run(
                       ["yt-dlp", "-o", out_file, "-f", "1061",
                        "--no-warnings", "--no-playlist",
-                       "--retries", "3", "--fragment-retries", "3", url],
-                      capture_output=True, timeout=2800
+                       "--retries", "3", "--fragment-retries", "3",
+                       "--socket-timeout", "30", url],
+                      capture_output=True, timeout=2700
                   )
                   size = os.path.getsize(out_file) if os.path.exists(out_file) else 0
-                  if size > 1000000:
-                      return f"OK: {subject}/{chapter}/{title} ({size//1024//1024}MB)"
-                  else:
+                  if size < 1000000:
                       if os.path.exists(part_file): os.remove(part_file)
-                      return f"FAIL: {subject}/{chapter}/{title}"
+                      return f"FAIL: {subject}/{chapter}/{title} ({size}B)"
+              except subprocess.TimeoutExpired:
+                  if os.path.exists(part_file): os.remove(part_file)
+                  return f"TIMEOUT: {subject}/{chapter}/{title}"
               except Exception as e:
                   return f"ERROR: {subject}/{chapter}/{title} - {e}"
 
+              # Upload to PoMf2
+              try:
+                  r = subprocess.run(
+                      ["curl", "-s", "-F", f"files[]=@{out_file}", UPLOAD_URL, "--max-time", "600"],
+                      capture_output=True, timeout=650
+                  )
+                  resp = json.loads(r.stdout.decode('utf-8', errors='replace'))
+                  if not resp.get("success"):
+                      # Delete file even if upload failed
+                      if os.path.exists(out_file): os.remove(out_file)
+                      return f"UPLOAD_FAIL: {subject}/{chapter}/{title} - {resp.get('description')}"
+
+                  purl = resp["files"][0]["url"]
+                  entry = {
+                      "url": purl, "subject": subject, "chapter": chapter,
+                      "title": title, "type": "video",
+                      "file": title + ".mp4",
+                      "size": resp["files"][0].get("size", 0)
+                  }
+
+                  # Delete from disk immediately
+                  if os.path.exists(out_file):
+                      os.remove(out_file)
+                  if os.path.exists(part_file):
+                      os.remove(part_file)
+
+                  return f"OK: {subject}/{chapter}/{title} ({size//1024//1024}MB) -> {purl}"
+              except Exception as e:
+                  if os.path.exists(out_file): os.remove(out_file)
+                  return f"UPLOAD_ERROR: {subject}/{chapter}/{title} - {e}"
+
           done = 0; failed = 0; skipped = 0
           with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-              futures = {pool.submit(download_one, item, i): i for i, item in enumerate(videos)}
+              futures = {}
+              for i, item in enumerate(videos, 1):
+                  future = pool.submit(download_upload_delete, item, i)
+                  futures[future] = (i, item)
+
               for future in as_completed(futures):
-                  idx = futures[future]
+                  idx, item = futures[future]
                   result = future.result()
                   if result.startswith("OK"):
                       done += 1
+                      # Add to links
+                      links.append({
+                          "url": result.split("-> ")[1] if "-> " in result else "",
+                          "subject": item["subject"],
+                          "chapter": item["chapter"],
+                          "title": item["title"],
+                          "type": "video",
+                          "file": item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip() + ".mp4",
+                          "size": 0
+                      })
+                      # Save links after each success
+                      save_links()
                       print(f"[{idx}/{len(videos)}] {result}", flush=True)
                   elif result.startswith("SKIP"):
                       skipped += 1
                   else:
                       failed += 1
                       print(f"[{idx}/{len(videos)}] {result}", flush=True)
+
                   total = done + failed + skipped
                   if total % 10 == 0:
                       print(f"Progress: {done} OK, {failed} FAIL, {skipped} SKIP / {len(videos)}", flush=True)
 
           print(f"Videos DONE: {done} OK, {failed} failed, {skipped} skipped")
-          PYEOF
-
-      - name: Upload to PoMf2
-        run: |
-          python3 << 'PYEOF'
-          import json, subprocess, os, time, glob
-
-          BASE = "nt_downloads"
-          UPLOAD_URL = "https://pomf2.lain.la/upload.php"
-          LINKS_TXT = "pomf_links.txt"
-          LINKS_JSON = "pomf_links.json"
-
-          links = []
-          if os.path.exists(LINKS_JSON):
-              with open(LINKS_JSON) as f:
-                  links = json.load(f)
-          uploaded = {l["url"] for l in links}
-          done = 0
-
-          for pattern, ftype in [("*.mp4", "video"), ("*.pdf", "pdf")]:
-              for filepath in sorted(glob.glob(os.path.join(BASE, "**", pattern), recursive=True)):
-                  if filepath.endswith(".part"):
-                      continue
-                  size = os.path.getsize(filepath)
-                  if size < 1000:
-                      continue
-
-                  rel = os.path.relpath(filepath, BASE)
-                  parts = rel.split(os.sep)
-                  subject = parts[0] if len(parts) > 0 else "unknown"
-                  chapter = parts[1] if len(parts) > 1 else ""
-                  title = os.path.splitext(os.path.basename(filepath))[0]
-
-                  r = subprocess.run(
-                      ["curl", "-s", "-F", f"files[]=@{filepath}", UPLOAD_URL, "--max-time", "600"],
-                      capture_output=True, timeout=650
-                  )
-                  resp = json.loads(r.stdout.decode('utf-8', errors='replace'))
-                  if resp.get("success"):
-                      url = resp["files"][0]["url"]
-                      entry = {
-                          "url": url, "subject": subject, "chapter": chapter,
-                          "title": title, "type": ftype,
-                          "file": os.path.basename(filepath),
-                          "size": resp["files"][0].get("size", 0)
-                      }
-                      links.append(entry)
-                      done += 1
-                      print(f"Uploaded [{ftype}]: {rel} -> {url}", flush=True)
-                  else:
-                      print(f"UPLOAD FAIL: {rel} - {resp.get('description')}", flush=True)
-
-                  if done % 20 == 0:
-                      print(f"Uploaded: {done} files", flush=True)
-
-          with open(LINKS_JSON, "w") as f:
-              json.dump(links, f, indent=2)
-          with open(LINKS_TXT, "w") as f:
-              for l in links:
-                  f.write(f"{l['url']}\t{l['subject']}/{l['chapter']}/{l['title']}\n")
-
-          print(f"=== POMF2 UPLOAD DONE: {len(links)} links ===")
+          save_links()
           PYEOF
 
       - name: Upload links artifact
