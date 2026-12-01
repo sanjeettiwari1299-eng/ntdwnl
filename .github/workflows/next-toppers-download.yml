@@ -1,10 +1,8 @@
 # .github/workflows/next-toppers-download.yml
-# Next Toppers Batch 58
-# PDFs → Frisk.page (2GB/file, 4GB/day limit)
-# Videos → PoMf2.lain.la (1GB/file, no daily limit)
-# Download → Upload → Delete for each file (disk space never fills up)
+# Next Toppers Batch 58 - Videos only → PoMf2
+# Download → Upload → Delete for each video (disk space never fills up)
 
-name: Next Toppers Download + Upload
+name: Next Toppers Videos Download
 
 on:
   workflow_dispatch:
@@ -50,7 +48,6 @@ jobs:
           batch58 = [b for b in data['jc'] if b['batch_id'] == 58][0]
 
           videos = []
-          pdfs = []
 
           def collect_files(items, subject_name, chapter_title, folder_path):
               for item in items:
@@ -69,8 +66,6 @@ jobs:
                       }
                       if '.m3u8' in url.lower() or '.mp4' in url.lower() or 'video' in url.lower():
                           videos.append(entry)
-                      elif '.pdf' in url.lower():
-                          pdfs.append(entry)
 
           for s in batch58['subjects']:
               sname = s.get('subject_name', '').replace('/', '_').replace(' ', '_').strip('_')
@@ -80,146 +75,9 @@ jobs:
 
           with open('videos_list.json', 'w') as f:
               json.dump(videos, f, indent=2)
-          with open('pdfs_list.json', 'w') as f:
-              json.dump(pdfs, f, indent=2)
-          print(f'Videos: {len(videos)}, PDFs: {len(pdfs)}')
+          print(f'Videos: {len(videos)}')
           "
 
-      # ============================================================
-      # PDFs → Frisk.page
-      # ============================================================
-      - name: Download PDFs + Upload to Frisk + Delete
-        run: |
-          python3 << 'PYEOF'
-          import json, subprocess, os, time
-
-          with open('pdfs_list.json') as f:
-              pdfs = json.load(f)
-
-          FRISK_UPLOAD = "https://frisk.page/api/files/upload"
-          BASE = "nt_downloads"
-          os.makedirs(BASE, exist_ok=True)
-
-          links = []
-          if os.path.exists("pomf_links.json"):
-              with open("pomf_links.json") as f:
-                  links = json.load(f)
-          uploaded_files = {l.get("file") for l in links if l.get("type") == "pdf"}
-
-          def frisk_upload(filepath, max_retries=3):
-              """Upload to Frisk: POST /api/files/upload → poll /api/files/upload-jobs/{id}"""
-              for attempt in range(max_retries):
-                  try:
-                      # Step 1: Upload file
-                      r = subprocess.run(
-                          ["curl", "-s", "-w", "\\n%{http_code}", "-F", f"file=@{filepath}", FRISK_UPLOAD, "--max-time", "300"],
-                          capture_output=True, timeout=350
-                      )
-                      output = r.stdout.decode('utf-8', errors='replace')
-                      parts = output.rstrip().rsplit("\n", 1)
-                      json_str = parts[0] if len(parts) == 2 else output
-                      http_code = parts[1] if len(parts) == 2 else "0"
-
-                      if not json_str.strip():
-                          print(f"  Empty response (HTTP {http_code}), retrying...", flush=True)
-                          time.sleep(5 * (attempt + 1))
-                          continue
-
-                      resp = json.loads(json_str)
-                      if not resp.get("job_id"):
-                          print(f"  No job_id: {resp}, retrying...", flush=True)
-                          time.sleep(5 * (attempt + 1))
-                          continue
-
-                      job_id = resp["job_id"]
-
-                      # Step 2: Poll for completion
-                      for poll in range(30):
-                          time.sleep(2)
-                          r2 = subprocess.run(
-                              ["curl", "-s", f"https://frisk.page/api/files/upload-jobs/{job_id}", "--max-time", "30"],
-                              capture_output=True, timeout=35
-                          )
-                          job = json.loads(r2.stdout.decode('utf-8', errors='replace'))
-                          if job.get("status") == "completed":
-                              upload = job.get("upload", {})
-                              return upload.get("file_url"), upload.get("size_bytes", 0)
-                          elif job.get("status") == "failed":
-                              print(f"  Job failed: {job.get('message')}", flush=True)
-                              break
-
-                      print(f"  Job timeout, retrying...", flush=True)
-                      time.sleep(5 * (attempt + 1))
-
-                  except json.JSONDecodeError:
-                      print(f"  JSON parse error, retrying...", flush=True)
-                      time.sleep(5 * (attempt + 1))
-                  except Exception as e:
-                      print(f"  Upload error: {e}, retrying...", flush=True)
-                      time.sleep(5 * (attempt + 1))
-
-              return None, 0
-
-          done = 0
-          failed = 0
-
-          for item in pdfs:
-              subject = item["subject"]
-              chapter = item["chapter"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
-              title = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
-              out_dir = os.path.join(BASE, subject, chapter)
-              os.makedirs(out_dir, exist_ok=True)
-              out_file = os.path.join(out_dir, title + ".pdf")
-
-              fname = title + ".pdf"
-              if fname in uploaded_files:
-                  done += 1
-                  continue
-
-              url = item["stream_url"]
-              subprocess.run(
-                  ["curl", "-sL", "-o", out_file, "--max-time", "120", url],
-                  capture_output=True, timeout=150
-              )
-              size = os.path.getsize(out_file) if os.path.exists(out_file) else 0
-              if size <= 1000:
-                  failed += 1
-                  print(f"PDF FAIL: {title} ({size}B)", flush=True)
-                  continue
-
-              purl, psize = frisk_upload(out_file)
-              if purl:
-                  entry = {
-                      "url": purl, "subject": subject, "chapter": chapter,
-                      "title": title, "type": "pdf",
-                      "file": fname, "size": psize
-                  }
-                  links.append(entry)
-                  uploaded_files.add(fname)
-                  done += 1
-                  print(f"PDF OK: {subject}/{chapter}/{title} ({size//1024}KB) -> {purl}", flush=True)
-              else:
-                  failed += 1
-                  print(f"PDF FRISK UPLOAD FAIL: {title}", flush=True)
-
-              if os.path.exists(out_file):
-                  os.remove(out_file)
-
-              if done % 50 == 0:
-                  print(f"PDFs: {done}/{len(pdfs)} (failed: {failed})", flush=True)
-
-          with open("pomf_links.json", "w") as f:
-              json.dump(links, f, indent=2)
-          with open("pomf_links.txt", "w") as f:
-              for l in links:
-                  f.write(f"{l['url']}\t{l['subject']}/{l['chapter']}/{l['title']}\n")
-
-          print(f"PDFs DONE: {done}/{len(pdfs)} (failed: {failed})")
-          PYEOF
-
-      # ============================================================
-      # Videos → PoMf2.lain.la
-      # ============================================================
       - name: Download Videos + Upload to PoMf2 + Delete
         run: |
           python3 << 'PYEOF'
@@ -237,7 +95,7 @@ jobs:
           if os.path.exists("pomf_links.json"):
               with open("pomf_links.json") as f:
                   links = json.load(f)
-          uploaded_files = {l.get("file") for l in links if l.get("type") == "video"}
+          uploaded_files = {l.get("file") for l in links}
 
           def save_links():
               with open("pomf_links.json", "w") as f:
@@ -365,7 +223,7 @@ jobs:
       - name: Upload links artifact
         uses: actions/upload-artifact@v4
         with:
-          name: all-links
+          name: video-links
           path: |
             pomf_links.txt
             pomf_links.json
@@ -376,5 +234,5 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add pomf_links.txt pomf_links.json
-          git commit -m "Progress: updated links" || echo "No changes to commit"
+          git commit -m "Progress: updated video links" || echo "No changes to commit"
           git push
