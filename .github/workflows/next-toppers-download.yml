@@ -1,6 +1,6 @@
 # .github/workflows/next-toppers-download.yml
 # Next Toppers Batch 58 - Videos only → PoMf2
-# Download → Upload → Delete for each video (disk space never fills up)
+# Download → Upload → Delete for each video
 
 name: Next Toppers Videos Download
 
@@ -89,53 +89,61 @@ jobs:
 
           POMF_UPLOAD = "https://pomf2.lain.la/upload.php"
           BASE = "nt_downloads"
-          WORKERS = 4
+          WORKERS = 3
 
+          # Load existing links
           links = []
           if os.path.exists("pomf_links.json"):
-              with open("pomf_links.json") as f:
-                  links = json.load(f)
+              try:
+                  with open("pomf_links.json") as f:
+                      links = json.load(f)
+              except:
+                  pass
           uploaded_files = {l.get("file") for l in links}
 
           def save_links():
-              with open("pomf_links.json", "w") as f:
-                  json.dump(links, f, indent=2)
-              with open("pomf_links.txt", "w") as f:
-                  for l in links:
-                      f.write(f"{l['url']}\t{l['subject']}/{l['chapter']}/{l['title']}\n")
+              try:
+                  with open("pomf_links.json", "w") as f:
+                      json.dump(links, f, indent=2)
+                  with open("pomf_links.txt", "w") as f:
+                      for l in links:
+                          f.write(f"{l['url']}\t{l['subject']}/{l['chapter']}/{l['title']}\n")
+              except Exception as e:
+                  print(f"Save links error: {e}", flush=True)
 
-          def pomf_upload(filepath, max_retries=3):
-              for attempt in range(max_retries):
+          def pomf_upload(filepath):
+              """Upload file to PoMf2 with safe JSON parsing."""
+              for attempt in range(3):
                   try:
                       r = subprocess.run(
-                          ["curl", "-s", "-w", "\\n%{http_code}", "-F", f"files[]=@{filepath}", POMF_UPLOAD, "--max-time", "600"],
+                          ["curl", "-s", "-F", f"files[]=@{filepath}", POMF_UPLOAD, "--max-time", "600"],
                           capture_output=True, timeout=650
                       )
-                      output = r.stdout.decode('utf-8', errors='replace')
-                      parts = output.rstrip().rsplit("\n", 1)
-                      json_str = parts[0] if len(parts) == 2 else output
-
-                      if not json_str.strip():
-                          print(f"  Empty response, retrying...", flush=True)
-                          time.sleep(5 * (attempt + 1))
+                      output = r.stdout.decode('utf-8', errors='replace').strip()
+                      if not output:
+                          print(f"  Empty response, retry {attempt+1}", flush=True)
+                          time.sleep(10)
                           continue
 
-                      resp = json.loads(json_str)
+                      try:
+                          resp = json.loads(output)
+                      except json.JSONDecodeError:
+                          print(f"  Not JSON: {output[:200]}", flush=True)
+                          time.sleep(10)
+                          continue
+
                       if resp.get("success"):
-                          return resp["files"][0]["url"], resp["files"][0].get("size", 0)
+                          return resp["files"][0]["url"]
                       else:
-                          print(f"  Upload failed: {resp.get('description')}, retrying...", flush=True)
-                          time.sleep(5 * (attempt + 1))
-                  except json.JSONDecodeError:
-                      print(f"  JSON parse error, retrying...", flush=True)
-                      time.sleep(5 * (attempt + 1))
+                          print(f"  Failed: {resp.get('description', 'unknown')}", flush=True)
+                          time.sleep(10)
                   except Exception as e:
-                      print(f"  Upload error: {e}, retrying...", flush=True)
-                      time.sleep(5 * (attempt + 1))
+                      print(f"  Error: {e}", flush=True)
+                      time.sleep(10)
 
-              return None, 0
+              return None
 
-          def download_upload_delete(item, idx):
+          def process_video(item, idx):
               subject = item["subject"]
               chapter = item["chapter"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
               title = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
@@ -152,7 +160,7 @@ jobs:
 
               # Download
               try:
-                  r = subprocess.run(
+                  subprocess.run(
                       ["yt-dlp", "-o", out_file, "-f", "1061",
                        "--no-warnings", "--no-playlist",
                        "--retries", "3", "--fragment-retries", "3",
@@ -169,54 +177,63 @@ jobs:
               except Exception as e:
                   return "ERROR: " + subject + "/" + chapter + "/" + title + " - " + str(e)
 
-              # Upload to PoMf2
-              purl, psize = pomf_upload(out_file)
+              # Upload
+              purl = pomf_upload(out_file)
+
+              # Delete from disk regardless
+              for f in [out_file, part_file]:
+                  if os.path.exists(f):
+                      os.remove(f)
+
               if purl:
-                  if os.path.exists(out_file): os.remove(out_file)
-                  if os.path.exists(part_file): os.remove(part_file)
                   return "OK: " + subject + "/" + chapter + "/" + title + " (" + str(size//1024//1024) + "MB) -> " + purl
               else:
-                  if os.path.exists(out_file): os.remove(out_file)
-                  if os.path.exists(part_file): os.remove(part_file)
                   return "UPLOAD_FAIL: " + subject + "/" + chapter + "/" + title
 
           done = 0; failed = 0; skipped = 0
-          with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-              futures = {}
-              for i, item in enumerate(videos, 1):
-                  future = pool.submit(download_upload_delete, item, i)
-                  futures[future] = (i, item)
 
-              for future in as_completed(futures):
-                  idx, item = futures[future]
-                  result = future.result()
-                  if result.startswith("OK"):
-                      done += 1
-                      title_clean = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
-                      entry = {
-                          "url": result.split("-> ")[1] if "-> " in result else "",
-                          "subject": item["subject"],
-                          "chapter": item["chapter"],
-                          "title": item["title"],
-                          "type": "video",
-                          "file": title_clean + ".mp4",
-                          "size": 0
-                      }
-                      links.append(entry)
-                      uploaded_files.add(title_clean + ".mp4")
-                      save_links()
-                      print(f"[{idx}/{len(videos)}] {result}", flush=True)
-                  elif result.startswith("SKIP"):
-                      skipped += 1
-                  else:
-                      failed += 1
-                      print(f"[{idx}/{len(videos)}] {result}", flush=True)
+          try:
+              with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+                  futures = {}
+                  for i, item in enumerate(videos, 1):
+                      future = pool.submit(process_video, item, i)
+                      futures[future] = (i, item)
 
-                  total = done + failed + skipped
-                  if total % 10 == 0:
-                      print(f"Progress: {done} OK, {failed} FAIL, {skipped} SKIP / {len(videos)}", flush=True)
+                  for future in as_completed(futures):
+                      try:
+                          idx, item = futures[future]
+                          result = future.result()
 
-          print(f"Videos DONE: {done} OK, {failed} failed, {skipped} skipped")
+                          if result.startswith("OK"):
+                              done += 1
+                              title_clean = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
+                              entry = {
+                                  "url": result.split("-> ")[1] if "-> " in result else "",
+                                  "subject": item["subject"],
+                                  "chapter": item["chapter"],
+                                  "title": item["title"],
+                                  "type": "video",
+                                  "file": title_clean + ".mp4",
+                                  "size": 0
+                              }
+                              links.append(entry)
+                              uploaded_files.add(title_clean + ".mp4")
+                              save_links()
+                              print(f"[{idx}/{len(videos)}] {result}", flush=True)
+                          elif result.startswith("SKIP"):
+                              skipped += 1
+                          else:
+                              failed += 1
+                              print(f"[{idx}/{len(videos)}] {result}", flush=True)
+
+                          total = done + failed + skipped
+                          if total % 10 == 0:
+                              print(f"Progress: {done} OK, {failed} FAIL, {skipped} SKIP / {len(videos)}", flush=True)
+
+                  print(f"Videos DONE: {done} OK, {failed} failed, {skipped} skipped")
+          except Exception as e:
+              print(f"Fatal error: {e}", flush=True)
+
           save_links()
           PYEOF
 
