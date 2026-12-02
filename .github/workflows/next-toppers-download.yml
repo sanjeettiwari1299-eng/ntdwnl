@@ -1,6 +1,6 @@
 # .github/workflows/next-toppers-download.yml
 # Next Toppers Batch 58 - Videos only → PoMf2
-# Simple sequential approach with bulletproof error handling
+# Slow downloads to avoid CloudFront rate limiting
 
 name: Next Toppers Videos Download
 
@@ -92,7 +92,6 @@ jobs:
               print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
           def safe_json(output):
-              """Parse JSON safely, return None if fails."""
               if not output or not output.strip():
                   return None
               try:
@@ -100,7 +99,6 @@ jobs:
               except:
                   return None
 
-          # Load video list
           try:
               with open("videos_list.json") as f:
                   videos = json.load(f)
@@ -114,7 +112,6 @@ jobs:
           BASE = "nt_downloads"
           os.makedirs(BASE, exist_ok=True)
 
-          # Load existing links
           links = []
           if os.path.exists("pomf_links.json"):
               try:
@@ -135,7 +132,6 @@ jobs:
                   log(f"Warning: save_links failed: {e}")
 
           def upload_to_pomf(filepath):
-              """Upload file to PoMf2, return URL or None."""
               for attempt in range(3):
                   try:
                       r = subprocess.run(
@@ -167,7 +163,6 @@ jobs:
                   title = item["title"].replace("/", "_").replace(":", "_").replace("|", "_").strip()
                   fname = title + ".mp4"
 
-                  # Skip if already uploaded
                   if fname in uploaded_files:
                       skipped += 1
                       continue
@@ -179,37 +174,52 @@ jobs:
 
                   url = item["stream_url"]
 
-                  # Download video
                   log(f"[{i}/{len(videos)}] Downloading: {subject}/{chapter}/{title}")
+
+                  # Download with slow mode to avoid CloudFront rate limiting
+                  # --sleep-requests: delay between HTTP requests
+                  # --sleep-interval: delay before starting download
+                  # --max-sleep-interval: max delay
                   try:
-                      subprocess.run(
+                      r = subprocess.run(
                           ["yt-dlp", "-o", out_file, "-f", "1061",
                            "--no-warnings", "--no-playlist",
-                           "--retries", "2", "--fragment-retries", "2",
-                           "--socket-timeout", "30", url],
-                          capture_output=True, timeout=1800
+                           "--retries", "5", "--fragment-retries", "5",
+                           "--socket-timeout", "60",
+                           "--sleep-requests", "1",
+                           "--sleep-interval", "3",
+                           "--max-sleep-interval", "8",
+                           "--user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                           url],
+                          capture_output=True, timeout=2700
                       )
                   except subprocess.TimeoutExpired:
                       log(f"  Download TIMEOUT")
                       if os.path.exists(part_file): os.remove(part_file)
                       failed += 1
+                      # Wait longer before next video
+                      time.sleep(15)
                       continue
                   except Exception as e:
                       log(f"  Download ERROR: {e}")
                       failed += 1
+                      time.sleep(15)
                       continue
 
                   # Check if download succeeded
-                  if not os.path.exists(out_file) or os.path.getsize(out_file) < 1000000:
+                  size = os.path.getsize(out_file) if os.path.exists(out_file) else 0
+                  if size < 1000000:
                       if os.path.exists(part_file): os.remove(part_file)
-                      log(f"  Download FAILED (size too small)")
+                      log(f"  Download FAILED (size: {size}B) - likely rate limited, waiting...")
                       failed += 1
+                      # Wait longer - 30s - to let CloudFront cool down
+                      time.sleep(30)
                       continue
 
-                  size = os.path.getsize(out_file)
+                  log(f"  Downloaded ({size//1024//1024}MB)")
 
                   # Upload to PoMf2
-                  log(f"  Uploading ({size//1024//1024}MB)...")
+                  log(f"  Uploading...")
                   purl = upload_to_pomf(out_file)
 
                   # Delete from disk
@@ -237,6 +247,9 @@ jobs:
                   else:
                       failed += 1
                       log(f"  UPLOAD FAILED")
+
+                  # Small delay between videos to avoid rate limiting
+                  time.sleep(3)
 
                   if done % 10 == 0:
                       log(f"Progress: {done} OK, {failed} FAIL, {skipped} SKIP / {len(videos)}")
